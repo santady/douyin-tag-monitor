@@ -1,0 +1,64 @@
+# Gitee Go 流水线：每周一 0 点后自动发豆瓣周帖
+#
+# 挂在哪：yosomite/douyin-tag-monitor（代码仓）。★不是 santady 那个镜像仓——
+#   额度、Gitee Go、ref 变量（DOUBAN_COOKIE / DOUBAN_GROUP / WECOM_WEBHOOK）
+#   都在 yosomite 这个账号下；santady 侧构建计费表坏了，所有入口都被
+#   「构建时长余额不足」秒拒（2026-11-30 排查）。
+#
+# 数据哪来：代码仓 main 不放数据（2026-11-27 拆去数据仓）。主路是 WEEK_DATA_URL：
+#   直接从 GitHub 公开镜像 santady/pulse-atlas-data#mirror 下快照（免密、
+#   不需要构建机有 git —— 2026-11-30 实测 Gitee 的 python 镜像里没 git，
+#   `git fetch origin data` 死等 12 分钟后被人工取消）。
+#   ★三份都要：xhs_topic_discuss.json.gz（App 讨论轮次）缺了，周图note平台列
+#   会整列退回「笔记」——11-30 首发周帖就是这么错的（本机预览讨论、发出去笔记）。
+#   gitee-data.yml 推的同仓 data 分支（WEEK_DATA_REF）只当有 git 环境的后备。
+#
+# 发什么：女明星 + 男明星的整周分类图（窗口 = 上周一 0 点 → 本周一 0 点），
+#   发到 3 个小组；周图在流水线里现画（GitHub 0 点轮只出 24 小时口径的图）。
+#
+# 注意格式（Gitee Go 校验很严，2026-11-08 踩过）：
+#   stages[] 里**直接**是 name/displayName/steps，不要多包一层 stage:，
+#   否则报 [配置结构错误] 位置: stages[0].steps。
+# 定时：triggers.schedule，七段 cron（秒 分 时 日 月 周 年）。
+#   '0 10 0 ? * MON *' = 每周一 00:10（2026-11-30 用户定）—— 0 点轮快照约
+#   00:01 就进镜像；万一晚到，脚本里 --wait-min 25 会轮询兜底。
+#
+version: '1.0'
+name: douban-weekly
+displayName: 豆瓣周帖（每周一自动发）
+
+triggers:
+  trigger: auto
+  schedule:
+    - cron: '0 10 0 ? * MON *'
+
+stages:
+  - name: douban-weekly
+    displayName: 现画周图 + 发帖
+    strategy: naturally
+    trigger: auto
+    steps:
+      - step: build@python
+        name: douban_weekly
+        displayName: python douban_weekly.py
+        pythonVersion: '3.11'
+        commands:
+          # 周图在流水线里现画，要 Pillow
+          - python -m pip install --quiet -i https://pypi.tuna.tsinghua.edu.cn/simple 'Pillow>=10.0,<12.0'
+          # Cookie 只走流水线变量，不再写进仓库：历史上内嵌过一次，仓库转公开后
+          # 任何能看到文件的人都能直接复用会话，务必只在变量里保存并定期更换。
+          # 小组仍走 ref 变量优先（DOUBAN_GROUP 没变）；
+          # 环境变量只挂在这一条命令上，不依赖跨命令 export 是否保留
+          # WEEK_DATA_URL：Gitee 构建镜像没有 git，快照直接从 GitHub 公开镜像下
+          #（免密、不占任何仓权限）；WEEK_DATA_REF 只在有 git 的环境里当后备。
+          - DOUBAN_COOKIE="${DOUBAN_COOKIE:?请在流水线变量里配置 DOUBAN_COOKIE}" DOUBAN_GROUP="${DOUBAN_GROUP:-735864,664827,751504}" WEEK_DATA_URL="https://raw.githubusercontent.com/santady/pulse-atlas-data/mirror/data/history.json.gz,https://raw.githubusercontent.com/santady/pulse-atlas-data/mirror/data/xhs_history.json.gz,https://raw.githubusercontent.com/santady/pulse-atlas-data/mirror/data/xhs_topic_discuss.json.gz" WEEK_DATA_REF=data python douban_weekly.py --wait-min 25
+        strategy:
+          retry: "0"
+          resource:
+            cpu: "1"
+            memory: "2"
+notify: []
+ref_variable:
+- DOUBAN_COOKIE
+- DOUBAN_GROUP
+- WECOM_WEBHOOK

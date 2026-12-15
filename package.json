@@ -1,0 +1,31 @@
+{
+  "name": "pulse-atlas",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vue-tsc -b && vite build",
+    "build:pwa": "python tools/build_pwa.py",
+    "preview": "vite preview",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "typecheck": "vue-tsc -b --pretty false"
+  },
+  "dependencies": {
+    "fflate": "^0.8.2",
+    "idb-keyval": "^6.2.1",
+    "pinia": "^3.0.3",
+    "vue": "^3.5.22",
+    "vue-router": "^4.5.1"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-vue": "^6.0.1",
+    "@types/node": "^24.10.0",
+    "jsdom": "^27.0.1",
+    "typescript": "~5.9.3",
+    "vite": "^7.1.7",
+    "vitest": "^5.1.1",
+    "vue-tsc": "^3.1.0"
+  }
+}

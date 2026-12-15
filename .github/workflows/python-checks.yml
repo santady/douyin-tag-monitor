@@ -1,0 +1,59 @@
+name: 静态检查
+
+# 这些自检不在每小时采集主流程里跑，避免每轮多花 9–10 秒；
+# 只在 Python/工具链或采集 workflow 发生代码变更时跑一次。
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - '*.py'
+      - 'tools/**'
+      - 'tools_note/**'
+      - 'requirements.txt'
+      - '.github/workflows/monitor.yml'
+      - '.github/workflows/python-checks.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: python-code-checks
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 准备 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: 安装依赖
+        run: python -m pip install --quiet -r requirements.txt
+
+      - name: 接口与写入自检
+        run: python tools/selftest_server.py
+
+      # 抓取层是两条采集链路的底座（传输指纹/限流/分类/回放），改动影响面大，
+      # 所以除每小时那轮之外，代码一变更也单独跑一遍（纯本地，1 秒级）。
+      - name: 抓取层自检
+        run: python tools/selftest_fetch_core.py
+
+      - name: 首周存档自检
+        run: python tools/selftest_week_archive.py
+
+      # 下面两项原来不在任何工作流里。它们只验编排/日期口径，自己造数据，
+      # 不依赖 history.json.gz（2026-11-27 数据分仓后这类文件已不在代码仓库），
+      # 2026-11-30 接进来。出图版式自检要真实采集数据才能跑，仍留在本地。
+      - name: 每日发帖编排自检
+        run: python tools/selftest_douban_daily.py
+
+      - name: 周帖标题日期自检
+        run: python tools/selftest_douban_weekly.py

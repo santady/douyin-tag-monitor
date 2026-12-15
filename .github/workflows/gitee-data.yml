@@ -1,0 +1,128 @@
+name: 数据同步
+
+# Gitee 的 git-receive 服务端处理通常要 2–3 分钟，放在主监控流程里会拖慢每小时
+# 采集。这里改成 Monitor 完成后的独立 workflow：只把 PWA 公开镜像里的 15 天当前
+# 数据推到 Gitee；主监控不再等待 Gitee。
+#
+# 2026-11-30 增加一步：同一批快照再推一份到**代码仓的 data 分支**
+# （yosomite/douyin-tag-monitor）。周帖流水线挂在代码仓上跑（额度在 yosomite），
+# 构建机只对本仓有凭据 —— 快照放同仓 data 分支，流水线 fetch 本仓即可，
+# 不需要任何跨仓密钥。
+on:
+  workflow_run:
+    workflows: ["主题采集任务"]
+    types: [completed]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gitee-data-sync
+  cancel-in-progress: true
+
+jobs:
+  sync:
+    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: 检出 PWA 数据镜像
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/pwa-data
+          for i in 1 2 3; do
+            if git clone --depth 1 --branch mirror \
+                https://github.com/santady/pulse-atlas-data.git /tmp/pwa-data; then
+              break
+            fi
+            if [ "$i" -lt 3 ]; then
+              echo "::warning::PWA 数据镜像第 $i 次 clone 失败，20 秒后重试"
+              sleep 20
+            fi
+          done
+          test -s /tmp/pwa-data/data/history.json.gz
+          echo "PWA 数据镜像：$(du -sh /tmp/pwa-data/data | cut -f1)"
+
+      - name: 推送到 Gitee 数据仓库
+        env:
+          GITEE_SSH_KEY: ${{ secrets.GITEE_SSH_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "$GITEE_SSH_KEY" ]; then
+            echo "::error::没配 GITEE_SSH_KEY，无法同步 Gitee 数据仓库"
+            exit 1
+          fi
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$GITEE_SSH_KEY" > ~/.ssh/gitee_deploy
+          chmod 600 ~/.ssh/gitee_deploy
+          export GIT_SSH_COMMAND="ssh -i $HOME/.ssh/gitee_deploy -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new"
+          if ! git ls-remote git@gitee.com:yosomite/douyin-monitor-data.git >/dev/null 2>&1; then
+            echo "::error::Gitee 数据仓库不存在或 SSH 无权限：yosomite/douyin-monitor-data"
+            exit 1
+          fi
+
+          rm -rf /tmp/gitee-data
+          git init -q /tmp/gitee-data
+          cd /tmp/gitee-data
+          mkdir -p data
+          cp -a /tmp/pwa-data/data/. data/
+          cat > README.md <<'EOF'
+          # douyin-monitor-data
+
+          dsp平台 / note平台主题监控的 15 天当前数据，由 GitHub Actions 自动更新。
+
+          - `data/history.json.gz`、`data/xhs_history.json.gz`、`data/xhs_topic_discuss.json.gz`：最近 15 天
+          - `data/report.md`、`data/xhs_report.md`：最新报表
+          - 全量归档不在本仓：见公开数据仓 `santady/pulse-atlas-data#mirror` 的 `archive/`
+          EOF
+          git add data README.md
+          git -c user.name='santady' \
+              -c user.email='santady@users.noreply.github.com' \
+              commit -m "数据仓库 $(date -u +'%Y-%m-%d %H:%M UTC')"
+          git remote add origin git@gitee.com:yosomite/douyin-monitor-data.git
+          for i in 1 2 3; do
+            echo "Gitee 数据仓库 push start: $(date -u +%H:%M:%S)"
+            if git push --progress --force origin HEAD:refs/heads/main; then
+              echo "Gitee 数据仓库 push done: $(date -u +%H:%M:%S)"
+              exit 0
+            fi
+            if [ "$i" -lt 3 ]; then
+              echo "::warning::Gitee 数据仓库第 $i 次推送失败，20 秒后重试"
+              sleep 20
+            fi
+          done
+          echo "::error::Gitee 数据仓库连续 3 次推送失败"
+          exit 1
+
+      # 周帖流水线跑在代码仓上，只对本仓有 git 凭据：快照放同仓 data 分支，
+      # 构建时 `git fetch origin data` 一次取走（约 1MB）。失败不拖垮主同步。
+      - name: 推快照到代码仓 data 分支（周帖流水线同仓取数）
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          export GIT_SSH_COMMAND="ssh -i $HOME/.ssh/gitee_deploy -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new"
+          rm -rf /tmp/code-data
+          git init -q /tmp/code-data
+          cd /tmp/code-data
+          git checkout -q --orphan data
+          cp /tmp/pwa-data/data/history.json.gz .
+          cp /tmp/pwa-data/data/xhs_history.json.gz .
+          cp /tmp/pwa-data/data/xhs_topic_discuss.json.gz .
+          git add history.json.gz xhs_history.json.gz xhs_topic_discuss.json.gz
+          git -c user.name='santady' \
+              -c user.email='santady@users.noreply.github.com' \
+              commit -q -m "快照 $(date -u +'%Y-%m-%d %H:%M UTC')"
+          git remote add origin git@gitee.com:yosomite/douyin-tag-monitor.git
+          for i in 1 2 3; do
+            if git push -q --force origin HEAD:refs/heads/data; then
+              echo "代码仓 data 分支已更新：$(date -u +%H:%M:%S)"
+              exit 0
+            fi
+            if [ "$i" -lt 3 ]; then
+              echo "::warning::data 分支第 $i 次推送失败，20 秒后重试"
+              sleep 20
+            fi
+          done
+          echo "::error::代码仓 data 分支连续 3 次推送失败"
+          exit 1

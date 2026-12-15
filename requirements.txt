@@ -1,0 +1,7 @@
+# 运行时依赖（2026-12-02）
+# 采集本身是纯标准库；只有出图 / 图表接口需要 Pillow。
+# curl_cffi 是抓取层的 TLS 指纹（模拟 Chrome），装不上会自动回退 urllib，
+# 所以它是「可选增强」：requirements 里带上，云端就默认启用。
+# 云端 GitHub Actions 的 monitor.yml 用 `pip install -r requirements.txt` 安装。
+Pillow>=10.0,<12.0
+curl_cffi>=0.7,<1.0

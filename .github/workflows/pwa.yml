@@ -1,0 +1,111 @@
+name: 前端构建
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'frontend/index.html'
+      - 'frontend/public/**'
+      - 'frontend/src/**'
+      - 'frontend/tests/**'
+      - 'package.json'
+      - 'package-lock.json'
+      - 'tsconfig.json'
+      - 'vite.config.ts'
+      - 'vitest.config.ts'
+      - 'requirements.txt'
+      - 'tools/build_pwa.py'
+      - 'tools/selftest_pwa_build.py'
+      - '.github/workflows/pwa.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: pwa-public-main
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-publish:
+    # A manual dispatch from another ref must never publish that ref.
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: 检出主分支源码
+        uses: actions/checkout@v4
+
+      - name: 准备 Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: 安装前端依赖
+        run: npm ci
+
+      - name: 前端测试
+        run: npm test
+
+      - name: 构建 Vite 前端
+        run: npm run build
+
+      - name: 准备 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: 安装图标构建依赖
+        run: python -m pip install --quiet -r requirements.txt
+
+      - name: PWA 构建自检
+        run: python tools/selftest_pwa_build.py
+
+      - name: 生成公开 PWA
+        run: python tools/build_pwa.py
+
+      - name: 发布到公开仓库 main
+        env:
+          # Reuse the existing public-repository credential name.  The value
+          # is never embedded in a remote URL, a file, or an output message.
+          PWA_PUSH_TOKEN: ${{ secrets.PWA_PUSH_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF" != 'refs/heads/main' ]]; then
+            echo '::error::PWA publication is restricted to main'
+            exit 1
+          fi
+          if [[ -z "$PWA_PUSH_TOKEN" ]]; then
+            echo '::error::PWA_PUSH_TOKEN is not configured'
+            exit 1
+          fi
+
+          PUBLIC_DIR="$RUNNER_TEMP/pwa-public"
+          rm -rf "$PUBLIC_DIR"
+          git clone --depth 1 --branch main \
+            https://github.com/santady/pulse-atlas-data.git "$PUBLIC_DIR"
+          cd "$PUBLIC_DIR"
+          if [[ "$(git branch --show-current)" != 'main' ]]; then
+            echo '::error::Public checkout is not on main'
+            exit 1
+          fi
+
+          # Replace only the app shell.  Keep .git, an optional custom-domain
+          # CNAME, and any existing public data directory; never check out,
+          # create, or push a mirror branch.
+          # Checksums prevent same-size files generated in the clone's second
+          # from being skipped by rsync's timestamp quick check.
+          rsync -a --checksum --delete --exclude='.git/' --exclude='data/' --exclude='CNAME' \
+            "$GITHUB_WORKSPACE/pwa/" "$PUBLIC_DIR/"
+          git add -A
+          if git diff --cached --quiet; then
+            echo 'PWA shell is unchanged; nothing to publish'
+            exit 0
+          fi
+          git -c user.name='github-actions[bot]' \
+              -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+              commit -m "发布 PWA ${GITHUB_SHA::12}"
+          AUTH=$(printf 'x-access-token:%s' "$PWA_PUSH_TOKEN" | base64 -w0)
+          git -c "http.extraheader=Authorization: Basic $AUTH" push origin HEAD:main

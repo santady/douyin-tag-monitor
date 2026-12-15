@@ -1,0 +1,85 @@
+__pycache__/
+*.pyc
+dy_cookie.txt
+*_cookie*.txt
+# 浏览器插件同步过来的 Cookie（JSON）：曾经被跟踪过，含真实登录态，别再进仓库
+dy_cookie_sync.json
+douban_group.txt
+# 控制台本地的搜索缓存（只给「添加主题」弹窗用，云端不需要）
+search_cache.json
+# 本地调试产物（截图 / 接口输出 / 一次性的浏览器脚本）
+_*.png
+_*.json
+_*.html
+_*.mjs
+git_path.txt
+
+# 单平台分类图已停用（2026-11-05 起发帖只用合成图）
+chart_*.png
+xhs_chart_*.png
+# 出图工作台默认输出目录（PNG/JPG/WebP 都是本机产物，不进仓库）
+charts/
+
+# App 网关一次性 dump 产物（原始数据，不进仓库）
+xhs_topic_discuss_app.json
+
+# 本地实验室与依赖（2026-11-07 起显式忽略：控制台 git add -A 别再把它们扫上 GitHub）
+# static/ _spider/ _rev/ = note平台签名逆向脚本与笔记，只留本地
+static/
+_spider/
+_rev/
+node_modules/
+frontend/dist/
+*.tsbuildinfo
+.knownPackages
+_*.log
+_preview/
+*.bad-*
+# 历史写盘的中间文件：正常会被 os.replace 掉，进程被杀时可能残留
+*.tmp
+server_app.log
+
+# 告警状态的跨进程锁文件（alert.py 并行采集时用，2026-11-09）：空文件、每次都重建，
+# 别让 git add -A 把它带进仓库
+alert_state.json.lock
+
+# 周报帖回过哪两个小时的档（本机状态，别跟着仓库跑）
+douban_record_state.json
+
+# 每日自动发帖记到哪儿了（本机/Gitee 工作区状态；云端判重以小组页面为准）
+douban_daily_state.json
+
+# 验证码事件日志（一行一个 JSON，2026-11-15 起）：本机/Gitee 构建环境各写各的，
+# 长期留存看企业微信推送与构建日志，别把日志本身提交进仓库
+douban_captcha_log.jsonl
+
+# 定时任务的运行笔记（Agent 自己的，别混进数据仓库）
+.workbuddy/
+.srv.log
+.widget.svg
+
+# PWA 发布目录是独立公开仓库（pulse-atlas-data），不纳入本仓库；
+# 本机截图和二维码也是交付/调试产物
+pwa/
+pwa-*.png
+
+# 本机的临时表：2026-11-15 用户定「不推送」，别让 git add -A 扫上去
+告别信_全量.xlsx
+
+# 2026-11-27 数据与代码分仓：数据进数据仓库（PWA mirror / Gitee data），
+# 代码仓库不再提交数据，避免每小时提交把 .git 历史撑大。
+history.json.gz
+history.json
+xhs_history.json.gz
+xhs_history.json
+xhs_topic_discuss.json.gz
+report.md
+xhs_report.md
+alert_state.json
+xhs_discuss_status.json
+week_archive.json
+douban_posts.json
+meta.json
+combined_*.png
+week_*.png
+archive/

@@ -1,0 +1,498 @@
+name: 主题采集任务
+
+on:
+  # 外部定时器每小时打 workflow_dispatch；这里保留一条 schedule 作兜底，
+  # 万一外部触发失效，整点仍能跑一轮（同一小时内的重复由采集脚本的防抖丢弃）。
+  schedule:
+    - cron: '13 * * * *'
+  workflow_dispatch:
+    inputs:
+      force_discuss:
+        description: '强制抓一轮note平台讨论数（忽略 45 分钟防抖闸，立即抓）'
+        required: false
+        default: false
+        type: boolean
+      test_alert:
+        description: '只发一条告警测试消息，验证推送渠道是否通（采集照常跑）'
+        required: false
+        default: false
+        type: boolean
+      full_checks:
+        description: '手动全检：运行前端测试、接口/写入自检和首周存档自检；每小时常规采集默认关闭'
+        required: false
+        default: false
+        type: boolean
+      sync_gitee_code:
+        description: '手动同步代码到 Gitee 代码仓库；常规轮不再同步 Gitee 代码仓库'
+        required: false
+        default: false
+        type: boolean
+      seed_full_archive:
+        description: '一次性：从代码仓库历史恢复全量归档（迁移完成后关闭）'
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: pulse-atlas
+  cancel-in-progress: false   # 正在跑就让它跑完，不要打断
+
+jobs:
+  monitor:
+    runs-on: ubuntu-latest    # Linux 计费 1x；Windows 2x、macOS 10x，别乱改
+    timeout-minutes: 15
+    permissions:
+      contents: write         # 需要把 history.json / report.md 提交回仓库
+    steps:
+      # note平台已并入本仓库（2026-11-05），不再 dispatch 旧仓库。
+      # 抓取顺序：note平台在前（量少、秒级），dsp平台在后（几分钟）
+      # —— 两边快照都落在采集窗口内，且dsp平台采集完自动合成图时，
+      # xhs_history.json.gz 已是本轮新数据。
+      #
+      # continue-on-error：任一平台出问题只让该步变红，不拖垮另一平台和数据提交。
+      - name: 检出代码
+        uses: actions/checkout@v4
+        with:
+          # 末尾要把整条历史推到 Gitee，浅克隆推不干净，这里取全量。
+          # 代价是每轮多拉 ~114MB（.git 里主要是历史字体），几十秒，可接受。
+          fetch-depth: 0
+
+      - name: 准备 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      # 2026-11-27：数据与代码分仓。代码仓库不再提交数据；
+      # 数据仓库（公开只读镜像的 mirror 分支）只放 15 天滚动数据和 archive/ 全量归档。
+      # 检出后先把数据拉到工作区根目录，后面所有脚本仍按原来的路径读写。
+      - name: 从数据仓库取数
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/data-repo
+          for i in 1 2 3; do
+            if git clone --depth 1 --branch mirror https://github.com/santady/pulse-atlas-data.git /tmp/data-repo; then
+              break
+            fi
+            if [ "$i" -lt 3 ]; then
+              echo "::warning::数据仓库拉取第 $i 次失败，20 秒后重试"
+              sleep 20
+            else
+              echo "::error::数据仓库连续 3 次拉取失败"
+              exit 1
+            fi
+          done
+          for f in /tmp/data-repo/data/*; do
+            case "$(basename "$f")" in
+              topics.json|xhs_topics.json) continue ;;
+            esac
+            cp "$f" "$GITHUB_WORKSPACE/"
+          done
+          mkdir -p "$GITHUB_WORKSPACE/archive"
+          if [ -d /tmp/data-repo/archive ]; then
+            cp -a /tmp/data-repo/archive/. "$GITHUB_WORKSPACE/archive/"
+          fi
+          # 首次迁移没有 archive；先把当前 30 天数据整份写进全量归档，
+          # 再让 monitor 按 KEEP_DAYS=15 裁剪当前文件，避免切到 15 天时丢老数据。
+          python tools/data_retention.py seed \
+            --root "$GITHUB_WORKSPACE" --archive-dir "$GITHUB_WORKSPACE/archive"
+
+      # 一次性迁移：代码仓库历史里还保留着 30 天以前的旧数据块。
+      # 勾选 seed_full_archive 后把它们并进 archive/，之后代码仓库就可以清历史。
+      - name: 从代码历史恢复全量归档（一次性）
+        if: ${{ github.event.inputs.seed_full_archive == 'true' }}
+        run: |
+          python tools/recover_full_history.py \
+            --root "$GITHUB_WORKSPACE" --archive-dir "$GITHUB_WORKSPACE/archive" --assets
+
+      # 中文字体已随仓库分发（assets/fonts/NotoSansSC-VF.ttf，一个可变字体顶常规+粗体两档），
+      # 不再 apt 安装——2026-11-06 04:01 那轮就是卡在 apt 装字体上，10 分钟超时被取消导致丢数据。
+      # 出图要真切到 Bold 实例，靠 pillow 里的 set_variation_by_name（Pillow ≥ 8，装最新版即可）。
+      - name: 安装绘图依赖
+        run: python -m pip install --quiet -r requirements.txt
+
+      # 告警通道自检（2026-11-09）：正常轮次成功时不发消息，所以「能不能收到告警」
+      # 只能靠这条验证。用法：Actions → Run workflow → 勾 test_alert → 手机上应收到
+      # 【告警通道自检】。走的是和真实告警完全相同的一套渠道。
+      - name: 告警通道自检
+        if: ${{ github.event.inputs.test_alert == 'true' }}
+        continue-on-error: true
+        env:
+          WECOM_WEBHOOK: ${{ secrets.WECOM_WEBHOOK }}
+          PUSHPLUS_TOKEN: ${{ secrets.PUSHPLUS_TOKEN }}
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          WEBHOOK_URL: ${{ secrets.WEBHOOK_URL }}
+        run: python alert.py test
+
+      # 先跑离线自检（真门禁）：增量算法坏了就失败退出，别把坏数据写进 xhs_history。
+      # 2026-11-07 之前配了 continue-on-error，自检挂了后面照跑——那这道门就是装饰。
+      - name: note平台自检
+        run: |
+          python tools_note/selftest.py
+          python tools_note/selftest_collect.py
+
+      # 手机网页 /m 的旧 JS/Python 增量自检已随页面删除（2026-11-10）；
+      # 现在由下面的 App 增量口径自检覆盖 App 的 deltaBefore/qoqOf，
+      # 桌面 /dy 与 /xhs 的列表值走后端 overview，不在前端复算。
+
+      # 「这轮提交改了哪些文件」是 Gitee 侧判断「周报帖的图要不要换」的唯一依据，
+      # 中文名被 git 转义过一次（2026-11-10 02:02：图明明变了却一直没换），
+      # 这里挡住同类退化：解出来的文件名不许带引号或 \NNN 残渣。
+      - name: 变更清单解析自检
+        run: python tools/selftest_gitchange.py
+
+      # 抓取层（2026-12-02）：响应分类、自适应限流翻倍/封顶/回落、录制回放
+      # 不走网络、TLS_ENGINE=urllib 回退通路。全程只打 127.0.0.1，1 秒级。
+      # 挡的是「裸数字 461 被当限流词」那类误判（曾让一轮 93 主题误报 9 次、耗时翻倍）。
+      - name: 抓取层自检
+        run: python tools/selftest_fetch_core.py
+
+      # Vue 前端承担桌面页、移动 PWA 和跨平台榜；旧 JS 口径自检已迁入 Vitest。
+      # 前端测试由 pwa.yml 在代码变更时执行；这里只在手动全检时重复跑一遍前端测试。
+      - name: 准备前端
+        if: ${{ github.event.inputs.full_checks == 'true' }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: 前端类型与单元自检
+        if: ${{ github.event.inputs.full_checks == 'true' }}
+        run: |
+          npm ci
+          npm run typecheck
+          npm test
+
+      # 接口契约/原子写入的离线门禁。临时端口启本地 Handler，
+      # 验证 spark=0、gzip、ETag 304、topics 原子替换和搜索缓存并发不丢条目。
+      # 2026-11-21：schedule 每小时跑会多花 4 秒、把整轮推到 3 分钟计费，改为只在手动全检时跑。
+      - name: 接口与写入自检
+        if: ${{ github.event.inputs.full_checks == 'true' }}
+        run: python tools/selftest_server.py
+
+      # 合并脚本是提交前最后一道数据闸：并集只增不减，但已删主题的整键
+      # 不能被远端灌回来（2026-11-10 黄景瑜旧 id 残留 116 条的教训）。
+      - name: 快照合并自检
+        run: python tools/selftest_merge_history.py
+
+      - name: 数据归档自检
+        run: python tools/selftest_data_retention.py
+
+      # 用假 git 离线执行同步脚本，挡住失败被吞、未入 GitHub 的提交被镜像等回归。
+      - name: 云端同步链路离线自检
+        run: python tools/selftest_workflow_sync.py
+
+      # 两层周报帖图：首周固定 + 当前周固定，满 7 天后换下一周；跨年、周一 0 点、
+      # 新周还没有完整档时保留上一周，这些分支用合成快照挡回归（2026-11-11）。
+      - name: 周报帖两层图自检
+        run: python tools/selftest_chart_week.py
+
+      # 首周独立归档：30 天历史裁剪后仍要出图；档案损坏、渲染失败、原子替换失败
+      # 都不能覆盖已归档数据（2026-11-12）。纯离线合成快照，不碰生产数据。
+      # 2026-11-21：8 秒门禁只在手动全检时跑，每小时采集默认跳过。
+      - name: 首周存档自检
+        if: ${{ github.event.inputs.full_checks == 'true' }}
+        run: python tools/selftest_week_archive.py
+
+      # 详情接口有播放量但没 user_count 时，采集会原地再试一次（2026-11-11 赵露思）。
+      - name: dsp平台参与人数重试自检
+        run: python tools/selftest_monitor_users.py
+
+      # 分类合成图 F 版版式（2026-11-11 定版）：主数字去 +、环比带 +、F 固定列。
+      - name: 分类图环比排版自检
+        run: python tools/selftest_combine_qoq.py
+
+      # 数字千分位逗号（2026-11-12 用户定「英文的、小一点」）：逗号单独小字号绘制，
+      # 无逗号时必须与 d.text 逐像素一致、右对齐右缘不动，漏改的 d.text(格式函数) 也要挡住。
+      - name: 数字逗号自检
+        run: python tools/selftest_chart_fonts.py
+
+      # 快照落库口径（2026-11-14 统一）：主路与控制台「取一次」共用 append_snapshot，
+      # 挡住「手动采集丢来源标记 / 顶掉云端基准 / 覆盖窗口漂移」这三类回归。
+      - name: 快照落库自检
+        run: python tools/selftest_append_snapshot.py
+
+      # 短时异动（server.analyze 的 shorts）：脉冲命中、小单不命中、阈值分平台。
+      - name: 短时异动自检
+        run: python tools/selftest_anomaly_short.py
+
+      # ---- 两个采集脚本**并行**跑（2026-11-09 用户定）----
+      # dsp平台和note平台各写各的文件（history.json.gz / xhs_history.json.gz），
+      # 谁也不读谁的产物，串行跑纯属白等：两边合计约 40s，并行后只取慢的那个。
+      # 唯一共享的是 alert_state.json（告警状态），alert.py 里已加文件锁。
+      #
+      # 注意：合成图**不在** monitor.py 里画了。monitor.py 先跑完时
+      # xhs_history.json.gz 可能还是上一轮的旧数据，会画出错图；出图挪到下面
+      # 单独一步，等两个采集都结束再跑。
+      #
+      # continue-on-error：任一平台出问题只让该步变红，不拖垮另一平台和数据提交。
+      # PYTHONUNBUFFERED：默认块缓冲会把两个进程的输出攒成一坨，出问题时看不清是谁的。
+      # 本步退出码取「谁失败就非 0」，但两个进程都会跑完，不会互相打断。
+      # 下面若配 REQ_GAP / CONCURRENCY，两个脚本会一起生效（默认值本来就相同）。
+      - name: 抓取dsp平台、note平台与讨论数（并行）
+        continue-on-error: true
+        env:
+          PYTHONUNBUFFERED: '1'
+          DISCUSS_ARGS: ${{ github.event.inputs.force_discuss == 'true' && '--force' || '' }}
+          # 在仓库 Settings → Secrets and variables → Actions 里配置
+          DOUYIN_COOKIE: ${{ secrets.DOUYIN_COOKIE }}     # 可选：有它就走快 6 倍的详情接口
+          XHS_SID: ${{ secrets.XHS_SID }}
+          XHS_HMAC: ${{ secrets.XHS_HMAC }}
+          XHS_DEVICE_ID: ${{ secrets.XHS_DEVICE_ID }}
+          XHS_GID: ${{ secrets.XHS_GID }}
+          XHS_ID_TOKEN: ${{ secrets.XHS_ID_TOKEN }}
+          WECOM_WEBHOOK: ${{ secrets.WECOM_WEBHOOK }}
+          PUSHPLUS_TOKEN: ${{ secrets.PUSHPLUS_TOKEN }}
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          WEBHOOK_URL: ${{ secrets.WEBHOOK_URL }}
+        run: |
+          # GitHub 的 run 默认是 `bash -e`：不关掉 errexit，dsp平台一失败就直接退出，
+          # 后面 wait 等不到，note平台的日志和退出码都丢了。
+          set +e
+          # 三路并行：dsp平台（几分钟）、note平台主采集（秒级）、note平台讨论数（App 网关，约 1 分钟）。
+          # 讨论数与主采集写不同文件，并行可把整轮压到 2 分钟内，避免免费分钟按 3 分钟计费。
+          python note_monitor.py & XPID=$!
+          echo "note平台 PID=$XPID"
+          python note_topic_discuss.py $DISCUSS_ARGS & DPID=$!
+          echo "讨论数 PID=$DPID"
+          python monitor.py; DYRC=$?
+          wait $XPID; XRC=$?
+          wait $DPID; DRC=$?
+          echo "===== 并行结束：dsp平台 exit=$DYRC，note平台 exit=$XRC，讨论数 exit=$DRC ====="
+          [ $DYRC -eq 0 ] && [ $XRC -eq 0 ] && [ $DRC -eq 0 ] || exit 1
+
+      # 合并图（dsp平台 × note平台，每个分类一张，豆瓣发帖用）：
+      # 只在北京时间 0 点那轮出图（--auto 判断，CHARTS=1 可强制），一天一张。
+      # 必须排在并行采集之后——它同时读 history.json.gz 和 xhs_history.json.gz。
+      - name: 生成合成图
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: python combine_charts.py --auto
+
+      # 太阳雨周报帖任务已于 2026-11-21 停止（用户定，以后不再更新）。
+      # 不再生成 week_今天是太阳雨.png；谷雨/两京十五日等其它主题不受影响。
+
+      # 谷雨图：太阳雨周报帖换图已停；仍生成 week_谷雨.png 备用，不再上传豆瓣。
+      - name: 生成周报帖图（谷雨）
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: python chart_week.py --name 谷雨 --from 11-08 --two-weeks --even-only
+
+      # 两京十五日（2026-11-20 用户定）：从今天起按太阳雨同规则，偶数整点生成一次
+      # （外部 cron 每小时触发，--even-only 把实际出图频率压到每 2 小时）。
+      - name: 生成分时图（两京十五日）
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: python chart_week.py --name 两京十五日 --from 11-20 --two-weeks --even-only
+
+      # ---- 数据新鲜度巡检（2026-11-09） ----
+      # 抓「跑成功了但数据没进来」的静默故障：Actions 没被触发、提交被 merge 冲突放弃、
+      # Gitee 镜像失败……这些前两步都发现不了。最新快照滞后 >3 小时（≈3 轮）就告警，
+      # 状态翻转才推（alert.py），不刷屏。放在提交之前：alert_state.json 会被带进仓库。
+      - name: 数据新鲜度巡检
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        env:
+          WECOM_WEBHOOK: ${{ secrets.WECOM_WEBHOOK }}
+          PUSHPLUS_TOKEN: ${{ secrets.PUSHPLUS_TOKEN }}
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          WEBHOOK_URL: ${{ secrets.WEBHOOK_URL }}
+        run: python tools/check_freshness.py
+
+      # 全量归档：把本轮 15 天窗口里的新快照并进 archive/*_full.json.gz。
+      # 当前文件保持 15 天给 PWA/Gitee Go；归档文件不参与 PWA 读取。
+      - name: 合并全量归档
+        if: ${{ !cancelled() }}
+        run: |
+          python tools/data_retention.py merge \
+            --root "$GITHUB_WORKSPACE" --archive-dir "$GITHUB_WORKSPACE/archive" --trim-current
+
+      - name: 提交数据快照与报表
+        id: commit_data
+        # dsp平台整轮抓失败时 monitor.py 退出 1（步骤变红），但本轮note平台已经抓到的
+        # 数据仍需落库，否则告警归告警、数据白丢一轮。cancelled 时不跑。
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          # 多链路并行时数据文件会被整文件覆盖丢快照（2026-11-08 一晚丢 4 条），
+          # 提交前先与远端做并集合并，保证快照只增不减。
+          # 2026-11-11 起三份都合并：dsp平台历史、note平台历史、note平台讨论数轮次。
+          # 这一步不再 `|| true`：本地文件损坏 / 写入失败必须变红，否则会在
+          # 合并失败的情况下把本地版本直接提交上去（数据闸失效）。
+          git fetch origin main
+          python tools/merge_history.py origin/main
+          # 历史、报表每轮都提交；合成图只在 0 点（北京时间）轮次重画（见 monitor.py），
+          # 其余轮次图片无变化自然不进提交（图片已压到 131KB/组）
+          git add -A
+          if git diff --staged --quiet; then
+            echo "数据无变化，跳过提交"
+          else
+            # `FILES:` 尾巴是给 Gitee 那份浅克隆看的 —— 它补不了历史（无凭据），
+            # 只能靠提交信息判断「这轮动没动某张图」（见 gitchange._files_from_msg）
+            # core.quotePath=false 必不可少：默认会按 C 风格把中文名转成
+            # "week_\344\273\212..."，Gitee 那边比对时永远对不上，
+            # 周报帖的图就一直不换（2026-11-10 02:02 踩过）。
+            CHANGED=$(git -c core.quotePath=false diff --cached --name-only | paste -sd ',' -)
+            git commit -m "数据更新 $(date -u +'%Y-%m-%d %H:%M UTC')" -m "FILES: $CHANGED"
+          fi
+          # 无数据变化也要同步远端，不能把检出时落后的 HEAD 强推到镜像。
+          # 采集期间远端可能又有提交；冲突时保留失败状态，交给兜底告警。
+          if ! git pull --rebase origin main; then
+            git rebase --abort || true
+            echo "::error::GitHub 同步 rebase 失败（可能存在冲突），本轮未完成同步，禁止镜像"
+            exit 1
+          fi
+          if ! git push origin HEAD:main; then
+            echo "::error::GitHub 推送失败，本轮未完成同步，禁止镜像"
+            exit 1
+          fi
+          # push 后重新确认远端：允许 main 又向前推进，但必须包含本轮 HEAD。
+          # 只输出已确认进入 origin/main 的 SHA；任何失败都不产生镜像输入。
+          git fetch origin main
+          SYNCED_SHA=$(git rev-parse --verify 'refs/remotes/origin/main^{commit}')
+          if [[ ! "$SYNCED_SHA" =~ ^[0-9a-f]{40}$ ]] || ! git merge-base --is-ancestor HEAD "$SYNCED_SHA"; then
+            echo "::error::无法确认本轮提交已进入 origin/main，禁止镜像"
+            exit 1
+          fi
+          echo "synced_sha=$SYNCED_SHA" >> "$GITHUB_OUTPUT"
+
+      # ---- 公开只读数据镜像（iPhone PWA） ----
+      # PWA 不内置 PAT；数据放在公开仓库的 mirror 孤立分支，页面用 raw URL 读取。
+      # 每次覆盖单个 commit 并强推，避免每小时快照把公开仓库历史撑大。
+      - name: 同步公开只读数据镜像（PWA）
+        id: sync_pwa_mirror
+        if: ${{ !cancelled() && steps.commit_data.outcome == 'success' && steps.commit_data.outputs.synced_sha != '' }}
+        continue-on-error: true
+        env:
+          PWA_PUSH_TOKEN: ${{ secrets.PWA_PUSH_TOKEN }}
+          SYNCED_SHA: ${{ steps.commit_data.outputs.synced_sha }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$SYNCED_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::warning::缺少有效 SHA，跳过 PWA 数据镜像"
+            exit 0
+          fi
+          if [ -z "$PWA_PUSH_TOKEN" ]; then
+            echo "::warning::没配 PWA_PUSH_TOKEN，跳过 PWA 数据镜像"
+            exit 0
+          fi
+          # 复用前面已经拉下来的数据仓库，避免再 clone 一次。
+          cd /tmp/data-repo
+          git checkout --orphan mirror-next
+          git rm -rf . >/dev/null 2>&1 || true
+          mkdir -p data archive
+          for f in topics.json xhs_topics.json history.json.gz xhs_history.json.gz \
+                   xhs_topic_discuss.json.gz report.md xhs_report.md \
+                   alert_state.json xhs_discuss_status.json week_archive.json \
+                   douban_posts.json; do
+            [ -f "$GITHUB_WORKSPACE/$f" ] && cp "$GITHUB_WORKSPACE/$f" "data/$f"
+          done
+          # 分类图/周报帖图也属于数据侧产物，Gitee Go 恢复后要用；PWA 不读它们。
+          find "$GITHUB_WORKSPACE" -maxdepth 1 -type f \( -name 'combined_*.png' -o -name 'week_*.png' \) \
+            -exec cp {} data/ \;
+          cp -a "$GITHUB_WORKSPACE/archive/." archive/
+          printf '{"source_sha":"%s","updated":"%s","keep_days":15}\n' \
+            "$SYNCED_SHA" "$(date -u +'%Y-%m-%dT%H:%M:%SZ')" > data/meta.json
+          git add data archive
+          git -c user.name='santady' \
+              -c user.email='santady@users.noreply.github.com' \
+              commit -m "数据镜像 $(date -u +'%Y-%m-%d %H:%M UTC')" \
+              -m "SOURCE: $SYNCED_SHA"
+          # 公开仓库读取不需要令牌；只有 push 时临时加 Authorization，避免把 token 写进 URL。
+          AUTH=$(printf 'x-access-token:%s' "$PWA_PUSH_TOKEN" | base64 -w0)
+          for i in 1 2 3; do
+            if git -c "http.extraheader=Authorization: Basic $AUTH" push --force origin mirror-next:mirror; then
+              echo "PWA 数据镜像已更新：$SYNCED_SHA"
+              exit 0
+            fi
+            if [ "$i" -lt 3 ]; then
+              echo "::warning::PWA 数据镜像第 $i 次推送失败，20 秒后重试"
+              sleep 20
+            fi
+          done
+          echo "::error::PWA 数据镜像连续 3 次推送失败"
+          exit 1
+
+      # ---- 单向镜像到 Gitee（代码仓库）----
+      # 2026-11-27 起代码仓库不再每小时同步；常规轮由独立的 gitee-data.yml
+      # 负责只推 15 天当前数据，避免 Gitee 服务端处理拖慢主监控流程。
+      # 代码变更后手动触发 workflow_dispatch 并勾选 sync_gitee_code；Gitee Go 恢复时
+      # 需要同时 clone 代码仓库和数据仓库。
+      # --force 的原因：Gitee 保存流水线配置时会写回一个提交，非强推会被拒；
+      #                 方向是单向的，GitHub 永远是权威源，强推不会丢东西。
+      # 用 yosomite 账号的个人 SSH 公钥（私钥放 GitHub Secret），避免在日志里出现令牌。
+      - name: 同步到 Gitee（代码仓库，仅手动）
+        id: sync_gitee
+        if: ${{ !cancelled() && steps.commit_data.outcome == 'success' && steps.commit_data.outputs.synced_sha != '' }}
+        continue-on-error: true
+        env:
+          GITEE_SSH_KEY: ${{ secrets.GITEE_SSH_KEY }}
+          SYNCED_SHA: ${{ steps.commit_data.outputs.synced_sha }}
+          SYNC_GITEE_CODE: ${{ github.event.inputs.sync_gitee_code || 'false' }}
+        run: |
+          set -euo pipefail
+          if [ "${SYNC_GITEE_CODE:-false}" != "true" ]; then
+            echo "常规轮不同步 Gitee（数据由 gitee-data.yml 独立同步）"
+            exit 0
+          fi
+          if [[ ! "$SYNCED_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::缺少有效的 GitHub 同步 SHA，禁止镜像"
+            exit 1
+          fi
+          if [ -z "$GITEE_SSH_KEY" ]; then
+            echo "::warning::没配 GITEE_SSH_KEY，跳过 Gitee 镜像"
+            exit 0
+          fi
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$GITEE_SSH_KEY" > ~/.ssh/gitee_deploy
+          chmod 600 ~/.ssh/gitee_deploy
+          export GIT_SSH_COMMAND="ssh -i $HOME/.ssh/gitee_deploy -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new"
+          git remote add gitee git@gitee.com:yosomite/douyin-tag-monitor.git 2>/dev/null || true
+          # 清掉 Gitee 侧的陈旧标签（如旧历史上的 apk），镜像只保留 main。
+          for t in $(git ls-remote --tags gitee 2>/dev/null | awk '{print $2}' | sed 's|refs/tags/||' | grep -v '\^{}' | sort -u); do
+            echo "删除 Gitee 陈旧标签：$t"
+            git push gitee --delete "refs/tags/$t" 2>/dev/null || true
+          done
+          # 仅重试镜像传输，不重试发布；耗尽后非零退出，outcome 供兜底告警使用。
+          for i in 1 2 3; do
+            # --progress 让日志保留真实上传量/速率，便于区分链路慢还是 Gitee 服务端慢。
+            echo "Gitee push start: $(date -u +%H:%M:%S)"
+            if git push --progress --force gitee "$SYNCED_SHA:refs/heads/main"; then
+              echo "Gitee push done: $(date -u +%H:%M:%S)"
+              exit 0
+            fi
+            if [ "$i" -lt 3 ]; then
+              echo "::warning::Gitee 镜像第 $i 次推送失败，20 秒后重试"
+              sleep 20
+            fi
+          done
+          echo "::error::Gitee 镜像连续 3 次推送失败"
+          exit 1
+
+      # ---- 流程失败兜底告警（2026-11-09） ----
+      # 覆盖自检门禁红、提交/推送失败、镜像失败这类「非采集」故障（采集失败由
+      # monitor.py / note_monitor.py 的自查负责，且带状态去重）。这里只在采集类
+      # 告警未生效时才发，避免同一故障推两条。
+      # 注意：持续失败时会每轮推一条——这是故意的，非采集故障需要人尽快看到。
+      - name: 流程失败告警
+        # continue-on-error 会把镜像 conclusion 变成 success，必须检查原始 outcome。
+        if: ${{ failure() || steps.sync_gitee.outcome == 'failure' }}
+        continue-on-error: true
+        env:
+          WECOM_WEBHOOK: ${{ secrets.WECOM_WEBHOOK }}
+          PUSHPLUS_TOKEN: ${{ secrets.PUSHPLUS_TOKEN }}
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          WEBHOOK_URL: ${{ secrets.WEBHOOK_URL }}
+        run: python alert.py workflow-fail
+
+      # 豆瓣发帖**不在本工作流里**（2026-11-02 21:05 从 GitHub 撤掉）。
+      # 起因：同一份 dbcl2 在机房 IP 与家宽 IP 之间交替使用，豆瓣判异地登录直接作废
+      # （20:26 还好好的，20:51 就「未登录」）。2026-11-14 用户确认 Cookie 其实可以跨
+      # 几个 IP 用，作废更像是「同一时段来回切」撞了风控。
+      # 2026-11-08 起交给 Gitee Go 流水线跑（见 .workflow/douban.yml）；2026-11-25
+      # 用户要求暂停，commands 目前只 echo；恢复时再还原实际发帖命令。

@@ -1,0 +1,73 @@
+name: 代码镜像
+
+# 把 GitHub main 镜像到代码仓 yosomite/douyin-tag-monitor（流水线跑在上面）。
+#
+# 2026-12-16：SSH 推送在 runner 上会挂到超时，改为优先走 HTTPS + 令牌，
+# 失败再退回 SSH（两个凭据都在仓库 Secrets 里）。
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gitee-code-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: 推送到 Gitee 代码仓
+        env:
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+          GITEE_SSH_KEY: ${{ secrets.GITEE_SSH_KEY }}
+        run: |
+          set -euo pipefail
+          git remote add gitee https://gitee.com/yosomite/douyin-tag-monitor.git
+          echo "推送 $(git rev-parse --short HEAD) → yosomite/douyin-tag-monitor main"
+
+          if [ -n "${GITEE_TOKEN:-}" ]; then
+            AUTH=$(printf 'yosomite:%s' "$GITEE_TOKEN" | base64 -w0)
+            for i in 1 2 3; do
+              if git -c "http.extraheader=Authorization: Basic $AUTH" \
+                   push --progress --force gitee HEAD:refs/heads/main; then
+                echo "HTTPS 推送成功：$(date -u +%H:%M:%S)"
+                exit 0
+              fi
+              if [ "$i" -lt 3 ]; then
+                echo "::warning::HTTPS 第 $i 次失败，20 秒后重试"
+                sleep 20
+              fi
+            done
+            echo "::warning::HTTPS 推送连续失败，改用 SSH"
+          else
+            echo "::warning::没有 GITEE_TOKEN，直接走 SSH"
+          fi
+
+          if [ -z "${GITEE_SSH_KEY:-}" ]; then
+            echo "::error::HTTPS 与 SSH 都没有可用凭据"
+            exit 1
+          fi
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$GITEE_SSH_KEY" > ~/.ssh/gitee_deploy
+          chmod 600 ~/.ssh/gitee_deploy
+          export GIT_SSH_COMMAND="ssh -i $HOME/.ssh/gitee_deploy -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=20"
+          git remote set-url gitee git@gitee.com:yosomite/douyin-tag-monitor.git
+          for i in 1 2 3; do
+            if git push --progress --force gitee HEAD:refs/heads/main; then
+              echo "SSH 推送成功：$(date -u +%H:%M:%S)"
+              exit 0
+            fi
+            if [ "$i" -lt 3 ]; then
+              echo "::warning::SSH 第 $i 次失败，20 秒后重试"
+              sleep 20
+            fi
+          done
+          echo "::error::Gitee 代码仓连续 3 次推送失败"
+          exit 1
