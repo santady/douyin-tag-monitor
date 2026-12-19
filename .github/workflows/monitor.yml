@@ -333,7 +333,10 @@ jobs:
           # 2026-11-11 起三份都合并：dsp平台历史、note平台历史、note平台讨论数轮次。
           # 这一步不再 `|| true`：本地文件损坏 / 写入失败必须变红，否则会在
           # 合并失败的情况下把本地版本直接提交上去（数据闸失效）。
-          fetch_main
+          if ! fetch_main; then
+            echo "::error::git fetch 连续 3 次失败，本轮未完成同步，禁止镜像"
+            exit 1
+          fi
           python tools/merge_history.py origin/main
           # 本轮检出的 main 可能已经落后（触发时记录的是旧 SHA）：不走 rebase ——
           # 讨论数快照是 gzip 二进制，两边都改必然冲突（2026-12-18 10 点 / 22 点）。
@@ -371,7 +374,10 @@ jobs:
           fi
           # push 后重新确认远端：允许 main 又向前推进，但必须包含本轮 HEAD。
           # 只输出已确认进入 origin/main 的 SHA；任何失败都不产生镜像输入。
-          fetch_main
+          if ! fetch_main; then
+            echo "::error::推送后确认 fetch 连续 3 次失败，无法确认本轮提交已进入 origin/main，禁止镜像"
+            exit 1
+          fi
           SYNCED_SHA=$(git rev-parse --verify 'refs/remotes/origin/main^{commit}')
           if [[ ! "$SYNCED_SHA" =~ ^[0-9a-f]{40}$ ]] || ! git merge-base --is-ancestor HEAD "$SYNCED_SHA"; then
             echo "::error::无法确认本轮提交已进入 origin/main，禁止镜像"
