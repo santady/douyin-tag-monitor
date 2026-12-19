@@ -1,10 +1,9 @@
 name: 主题采集任务
 
 on:
-  # 外部定时器每小时打 workflow_dispatch；这里保留一条 schedule 作兜底，
-  # 万一外部触发失效，整点仍能跑一轮（同一小时内的重复由采集脚本的防抖丢弃）。
-  schedule:
-    - cron: '13 * * * *'
+  # 只保留 workflow_dispatch：外部定时器每小时整点调用一轮（见 TRIGGER.md）。
+  # 2026-12-19 去掉 schedule 兜底：托管平台的 cron 会延迟 30–45 分钟才真正起跑，
+  # 跟整点那轮撞在同一小时（一小时落两条快照），还会把整点那轮挤成 rebase 冲突。
   workflow_dispatch:
     inputs:
       force_discuss:
@@ -318,13 +317,32 @@ jobs:
           set -euo pipefail
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          # 网络瞬断重试（2026-12-19 04:00 一次 fetch 被瞬断打挂：Failed to connect ... 443）
+          fetch_main() {
+            for i in 1 2 3; do
+              if git fetch origin main; then return 0; fi
+              if [ "$i" -lt 3 ]; then
+                echo "::warning::git fetch 第 $i 次失败，15 秒后重试"
+                sleep 15
+              fi
+            done
+            return 1
+          }
           # 多链路并行时数据文件会被整文件覆盖丢快照（2026-11-08 一晚丢 4 条），
           # 提交前先与远端做并集合并，保证快照只增不减。
           # 2026-11-11 起三份都合并：dsp平台历史、note平台历史、note平台讨论数轮次。
           # 这一步不再 `|| true`：本地文件损坏 / 写入失败必须变红，否则会在
           # 合并失败的情况下把本地版本直接提交上去（数据闸失效）。
-          git fetch origin main
+          fetch_main
           python tools/merge_history.py origin/main
+          # 本轮检出的 main 可能已经落后（触发时记录的是旧 SHA）：不走 rebase ——
+          # 讨论数快照是 gzip 二进制，两边都改必然冲突（2026-12-18 10 点 / 22 点）。
+          # 合并脚本已经把远端那份并进工作区，这里把分支挪到 origin/main 顶端，
+          # 再用并集后的工作区重新落一个提交即可（历史保持线性，push 是快进）。
+          if ! git merge-base --is-ancestor origin/main HEAD; then
+            echo "origin/main 已前进，基于最新提交重新落盘"
+            git reset --soft origin/main
+          fi
           # 历史、报表每轮都提交；合成图只在 0 点（北京时间）轮次重画（见 monitor.py），
           # 其余轮次图片无变化自然不进提交（图片已压到 131KB/组）
           git add -A
@@ -339,20 +357,21 @@ jobs:
             CHANGED=$(git -c core.quotePath=false diff --cached --name-only | paste -sd ',' -)
             git commit -m "数据更新 $(date -u +'%Y-%m-%d %H:%M UTC')" -m "FILES: $CHANGED"
           fi
-          # 无数据变化也要同步远端，不能把检出时落后的 HEAD 强推到镜像。
-          # 采集期间远端可能又有提交；冲突时保留失败状态，交给兜底告警。
-          if ! git pull --rebase origin main; then
-            git rebase --abort || true
-            echo "::error::GitHub 同步 rebase 失败（可能存在冲突），本轮未完成同步，禁止镜像"
-            exit 1
-          fi
-          if ! git push origin HEAD:main; then
+          pushed=0
+          for i in 1 2 3; do
+            if git push origin HEAD:main; then pushed=1; break; fi
+            if [ "$i" -lt 3 ]; then
+              echo "::warning::git push 第 $i 次失败，15 秒后重试"
+              sleep 15
+            fi
+          done
+          if [ "$pushed" != "1" ]; then
             echo "::error::GitHub 推送失败，本轮未完成同步，禁止镜像"
             exit 1
           fi
           # push 后重新确认远端：允许 main 又向前推进，但必须包含本轮 HEAD。
           # 只输出已确认进入 origin/main 的 SHA；任何失败都不产生镜像输入。
-          git fetch origin main
+          fetch_main
           SYNCED_SHA=$(git rev-parse --verify 'refs/remotes/origin/main^{commit}')
           if [[ ! "$SYNCED_SHA" =~ ^[0-9a-f]{40}$ ]] || ! git merge-base --is-ancestor HEAD "$SYNCED_SHA"; then
             echo "::error::无法确认本轮提交已进入 origin/main，禁止镜像"
