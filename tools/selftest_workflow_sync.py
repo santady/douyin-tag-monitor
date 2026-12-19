@@ -5,6 +5,10 @@
 从实际工作流提取脚本和条件；假 git 模拟本地/远端 SHA、冲突和传输失败。
 所有副作用限于临时目录，清空命令搜索路径，python/git/sleep 均由函数替身接管。
 运行：python tools/selftest_workflow_sync.py（Windows 需要 Git Bash）。
+
+2026-12-19 起提交步骤不再 `git pull --rebase`（讨论数快照是 gzip 二进制，两边都改
+必然冲突）：改为 fetch（带重试）→ python 并集合并 → 分支落后时 reset --soft 到
+origin/main → 用并集后的工作区重新落提交 → push（带重试）→ 再 fetch 确认。
 """
 import ast
 import itertools
@@ -19,6 +23,7 @@ import unittest
 
 WORKFLOW = Path(__file__).resolve().parents[1] / ".github/workflows/monitor.yml"
 OLD, REMOTE, LOCAL, REBASED, ADVANCED = (c * 40 for c in "abcde")
+REWRITTEN = "f" * 40
 
 
 def load_steps():
@@ -78,12 +83,16 @@ def condition(expression, *, failed=False, cancelled=False, **values):
 FAKE_SHELL = r'''
 # 不继承真实命令搜索路径，即使脚本误加采集/推送命令也不能落到真实程序。
 PATH=/__workflow_sync_offline_no_commands__
-HEAD_SHA=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+OLD_SHA=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+HEAD_SHA=$OLD_SHA
 REMOTE_SHA=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+if [[ "${TEST_SAME_BASE:-0}" == "1" ]]; then REMOTE_SHA=$HEAD_SHA; fi
 TRACKING_SHA=$HEAD_SHA
 FETCH_COUNT=0
+PUSH_COUNT=0
 COMMITTED=0
 PUSHED=0
+PUSHED_SHA=
 MIRROR_ATTEMPTS=0
 trace() {
   { printf '%s' "$1"; shift; printf '\t%s' "$@"; printf '\n'; } >> "$TEST_LOG"
@@ -96,7 +105,10 @@ git() {
     fetch)
       [[ "$*" == 'fetch origin main' ]] || return 97
       FETCH_COUNT=$((FETCH_COUNT + 1))
-      if [[ "$FETCH_COUNT" == "${TEST_FAIL_FETCH:-0}" ]]; then return 41; fi
+      # TEST_FAIL_FETCH=N：前 N 次 fetch 全部失败（模拟网络瞬断）。
+      if [[ "$FETCH_COUNT" -le "${TEST_FAIL_FETCH:-0}" ]]; then return 41; fi
+      # TEST_FAIL_CONFIRM_FETCH=1：推送后的确认 fetch 全部失败。
+      if [[ "${TEST_FAIL_CONFIRM_FETCH:-0}" == 1 && "$PUSHED" == 1 ]]; then return 41; fi
       if [[ "$FETCH_COUNT" -ge 2 ]]; then
         case "${TEST_CONFIRM:-same}" in
           advanced) REMOTE_SHA=eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee ;;
@@ -105,6 +117,12 @@ git() {
         esac
       fi
       TRACKING_SHA=$REMOTE_SHA
+      ;;
+    reset)
+      [[ "$*" == 'reset --soft origin/main' ]] || return 97
+      # --soft：工作区/暂存区保留，只把分支挪到 origin/main 顶端。
+      # 若此时尚未 commit（重放上一轮已提交的内容），HEAD 就是 origin/main 的 SHA。
+      HEAD_SHA=$TRACKING_SHA
       ;;
     diff)
       case "$*" in
@@ -118,25 +136,13 @@ git() {
       COMMITTED=1
       HEAD_SHA=cccccccccccccccccccccccccccccccccccccccc
       ;;
-    pull)
-      [[ "$*" == 'pull --rebase origin main' ]] || return 97
-      if [[ "${TEST_FAIL_REBASE:-0}" == 1 ]]; then return 43; fi
-      TRACKING_SHA=$REMOTE_SHA
-      if [[ "$COMMITTED" == 1 ]]; then
-        HEAD_SHA=dddddddddddddddddddddddddddddddddddddddd
-      else
-        HEAD_SHA=$REMOTE_SHA
-      fi
-      ;;
-    rebase)
-      [[ "$*" == 'rebase --abort' ]] || return 97
-      return "${TEST_ABORT_RC:-0}"
-      ;;
     push)
       if [[ "$*" == 'push origin HEAD:main' ]]; then
-        if [[ "${TEST_FAIL_PUSH:-0}" == 1 ]]; then return 44; fi
+        PUSH_COUNT=$((PUSH_COUNT + 1))
+        if [[ "$PUSH_COUNT" -le "${TEST_FAIL_PUSH:-0}" ]]; then return 44; fi
         REMOTE_SHA=$HEAD_SHA
         PUSHED=1
+        PUSHED_SHA=$HEAD_SHA
       elif [[ "${2:-} ${3:-} ${4:-}" == '--progress --force gitee' && "$#" == 5 ]]; then
         MIRROR_ATTEMPTS=$((MIRROR_ATTEMPTS + 1))
         if [[ "$MIRROR_ATTEMPTS" -le "${TEST_MIRROR_FAILURES:-0}" ]]; then return 45; fi
@@ -149,9 +155,18 @@ git() {
       printf '%s\n' "$TRACKING_SHA"
       ;;
     merge-base)
-      [[ "$*" == "merge-base --is-ancestor HEAD $TRACKING_SHA" ]] || return 97
-      [[ "$PUSHED" == 1 ]] || return 1
-      [[ "$HEAD_SHA" == "$TRACKING_SHA" || "${TEST_CONFIRM:-same}" == advanced ]] || return 1
+      case "$*" in
+        'merge-base --is-ancestor origin/main HEAD')
+          # 分支顶端是否已经包含 origin/main：相同 SHA 才算包含，否则要走 reset。
+          [[ "$TRACKING_SHA" == "$HEAD_SHA" ]] || return 1
+          ;;
+        "merge-base --is-ancestor HEAD $TRACKING_SHA")
+          # 只认「本轮确实把 HEAD 推上去过」且远端仍指向它（或只是继续前进）。
+          [[ "$PUSHED" == 1 ]] || return 1
+          [[ "$PUSHED_SHA" == "$TRACKING_SHA" || "${TEST_CONFIRM:-same}" == advanced ]] || return 1
+          ;;
+        *) return 97 ;;
+      esac
       ;;
     *) printf 'Unexpected fake git command\n' >&2; return 97 ;;
   esac
@@ -231,41 +246,75 @@ class WorkflowSyncTest(unittest.TestCase):
             # continue-on-error: true 的实际 conclusion，即使原始 outcome 失败。
             "steps.sync_gitee.conclusion": "success" if outcome == "failure" else outcome})
 
-    def test_success_uses_confirmed_rebased_sha(self):
+    def test_success_resets_onto_latest_remote_and_confirms_sha(self):
+        # 检出的是旧 SHA（aaa），远端已前进到 bbb：合并并集后 reset --soft，重新落提交。
         result, calls, outputs = self.run_script(self.commit)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(outputs, {"synced_sha": REBASED})
-        self.assertNotIn(outputs["synced_sha"], (OLD, REMOTE, LOCAL))
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertEqual(outputs, {"synced_sha": LOCAL})
+        self.assertNotIn(outputs["synced_sha"], (OLD, REMOTE))
+        self.assertIn(["git", "reset", "--soft", "origin/main"], calls)
+        self.assertIn(["python", "tools/merge_history.py", "origin/main"], calls)
+        self.assertNotIn(["git", "pull", "--rebase", "origin", "main"], calls)
+        self.assertLess(calls.index(["python", "tools/merge_history.py", "origin/main"]),
+                        calls.index(["git", "reset", "--soft", "origin/main"]))
+        self.assertLess(calls.index(["git", "reset", "--soft", "origin/main"]),
+                        calls.index(["git", "commit", "-m", "数据更新 2026-11-12 00:00 UTC",
+                                     "-m", "FILES: history.json.gz,report.md"]))
         self.assertLess(calls.index(["git", "push", "origin", "HEAD:main"]),
-                        calls.index(["git", "merge-base", "--is-ancestor", "HEAD", REBASED]))
+                        calls.index(["git", "merge-base", "--is-ancestor", "HEAD", LOCAL]))
+        self.assertEqual([c for c in calls if c[:2] == ["git", "fetch"]],
+                         [["git", "fetch", "origin", "main"], ["git", "fetch", "origin", "main"]])
         self.assertTrue(self.mirror_allowed("success", outputs["synced_sha"]))
         mirrored, mirror_calls, _ = self.run_script(self.mirror, SYNCED_SHA=outputs["synced_sha"])
         self.assertEqual(mirrored.returncode, 0, mirrored.stderr)
         self.assertEqual([c for c in mirror_calls if c[:2] == ["git", "push"]],
-                         [["git", "push", "--progress", "--force", "gitee", REBASED + ":refs/heads/main"]])
+                         [["git", "push", "--progress", "--force", "gitee", LOCAL + ":refs/heads/main"]])
 
     def test_no_changes_still_syncs_ahead_remote(self):
         result, calls, outputs = self.run_script(self.commit, TEST_CHANGED=0)
-        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
         self.assertEqual(outputs, {"synced_sha": REMOTE})
         self.assertFalse(any(c[:2] == ["git", "commit"] for c in calls))
-        self.assertIn(["git", "pull", "--rebase", "origin", "main"], calls)
+        self.assertIn(["git", "reset", "--soft", "origin/main"], calls)
+        self.assertIn(["git", "push", "origin", "HEAD:main"], calls)
         mirrored, mirror_calls, _ = self.run_script(self.mirror, SYNCED_SHA=outputs["synced_sha"])
         self.assertEqual(mirrored.returncode, 0, mirrored.stderr)
         self.assertIn(["git", "push", "--progress", "--force", "gitee", REMOTE + ":refs/heads/main"], mirror_calls)
 
+    def test_same_base_skips_reset(self):
+        # 检出的就是远端最新（aaa == origin/main）：不需要 reset，合并不改历史。
+        result, calls, outputs = self.run_script(self.commit, TEST_SAME_BASE=1)
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertEqual(outputs, {"synced_sha": LOCAL})
+        self.assertNotIn(["git", "reset", "--soft", "origin/main"], calls)
+        self.assertIn(["git", "commit", "-m", "数据更新 2026-11-12 00:00 UTC",
+                       "-m", "FILES: history.json.gz,report.md"], calls)
+
+    def test_transient_network_failures_are_retried(self):
+        # fetch 第 1 次瞬断 → 15 秒后重试成功。
+        result, calls, outputs = self.run_script(self.commit, TEST_FAIL_FETCH=1)
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertEqual(outputs, {"synced_sha": LOCAL})
+        self.assertEqual([c for c in calls if c[0] == "sleep"], [["sleep", "15"]])
+        # push 第 1 次瞬断 → 15 秒后重试成功。
+        result, calls, outputs = self.run_script(self.commit, TEST_FAIL_PUSH=1)
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertEqual(outputs, {"synced_sha": LOCAL})
+        self.assertEqual([c for c in calls if c[:2] == ["git", "push"]],
+                         [["git", "push", "origin", "HEAD:main"], ["git", "push", "origin", "HEAD:main"]])
+        self.assertEqual([c for c in calls if c[0] == "sleep"], [["sleep", "15"]])
+
     def test_remote_advances_after_push(self):
         result, calls, outputs = self.run_script(self.commit, TEST_CONFIRM="advanced")
-        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
         self.assertEqual(outputs, {"synced_sha": ADVANCED})
         self.assertIn(["git", "merge-base", "--is-ancestor", "HEAD", ADVANCED], calls)
 
     def test_commit_and_sync_failures_never_export_sha(self):
         cases = [
-            {"TEST_FAIL_FETCH": 1}, {"TEST_MERGE_RC": 1}, {"TEST_FAIL_COMMIT": 1},
-            {"TEST_FAIL_REBASE": 1}, {"TEST_FAIL_REBASE": 1, "TEST_ABORT_RC": 1},
-            {"TEST_CHANGED": 0, "TEST_FAIL_REBASE": 1}, {"TEST_FAIL_PUSH": 1},
-            {"TEST_FAIL_FETCH": 2}, {"TEST_CONFIRM": "rewritten"},
+            {"TEST_FAIL_FETCH": 3}, {"TEST_FAIL_CONFIRM_FETCH": 1},
+            {"TEST_MERGE_RC": 1}, {"TEST_FAIL_COMMIT": 1},
+            {"TEST_FAIL_PUSH": 3}, {"TEST_CONFIRM": "rewritten"},
             {"TEST_CONFIRM": "malformed"},
         ]
         for case in cases:
@@ -276,14 +325,31 @@ class WorkflowSyncTest(unittest.TestCase):
                 self.assertFalse(self.mirror_allowed("failure", outputs.get("synced_sha", ""), failed=True))
                 self.assertTrue(self.alert_allowed("skipped", failed=True))
                 pushes = [c for c in calls if c[:2] == ["git", "push"]]
-                if case.get("TEST_FAIL_REBASE"):
-                    self.assertIn(["git", "rebase", "--abort"], calls)
+                if case.get("TEST_FAIL_FETCH"):
+                    # 3 次 fetch 全挂：不合并、不提交、不推送。
+                    self.assertEqual(pushes, [])
+                    self.assertFalse(any(c[:2] == ["git", "commit"] for c in calls))
+                    self.assertEqual([c for c in calls if c[0] == "sleep"], [["sleep", "15"], ["sleep", "15"]])
+                elif case.get("TEST_FAIL_CONFIRM_FETCH"):
+                    # 推送后确认 fetch 3 次全挂：不能导出 SHA，禁止镜像。
+                    self.assertEqual(len(pushes), 1)
                     self.assertIn("::error::", result.stdout)
+                    self.assertEqual([c for c in calls if c[0] == "sleep"], [["sleep", "15"], ["sleep", "15"]])
+                elif case.get("TEST_MERGE_RC"):
+                    # 并集合并失败必须中止，不能把本地版本直接提交。
                     self.assertEqual(pushes, [])
-                elif case.get("TEST_FAIL_FETCH") == 1 or case.get("TEST_MERGE_RC") or case.get("TEST_FAIL_COMMIT"):
+                    self.assertFalse(any(c[:2] == ["git", "reset"] for c in calls))
+                elif case.get("TEST_FAIL_COMMIT"):
                     self.assertEqual(pushes, [])
+                elif case.get("TEST_FAIL_PUSH"):
+                    # 3 次推送全挂：报错退出，不导出 SHA。
+                    self.assertEqual(len(pushes), 3)
+                    self.assertIn("::error::", result.stdout)
+                    self.assertEqual([c for c in calls if c[0] == "sleep"], [["sleep", "15"], ["sleep", "15"]])
                 else:
-                    self.assertEqual(pushes, [["git", "push", "origin", "HEAD:main"]])
+                    # 远端被改写（rewritten）或返回非法 SHA（malformed）：禁止镜像。
+                    self.assertEqual(len(pushes), 1)
+                    self.assertIn("::error::", result.stdout)
 
     def test_mirror_bounded_retries_and_failure_alert(self):
         for failures in (0, 1, 2, 3):
